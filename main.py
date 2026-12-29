@@ -94,6 +94,7 @@ def yt_resolve(video_id: str) -> dict:
         "skip_download": True,
         # m4a iOS'da ham ijro etiladi; faqat oddiy HTTP formatlar
         "format": "140/bestaudio[ext=m4a][protocol^=http]/18",
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv"]}},
     }
     with ydl(**opts) as y:
         info = y.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)

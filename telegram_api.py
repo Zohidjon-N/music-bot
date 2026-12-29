@@ -45,6 +45,7 @@ def download(video_id: str, folder: str) -> Path:
     opts = {
         "max_filesize": MAX_BYTES,
         "format": "140/bestaudio[ext=m4a]",
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv"]}},
         "outtmpl": f"{folder}/{video_id}.%(ext)s",
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1200"),
     }
