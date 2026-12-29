@@ -50,7 +50,8 @@ def download(video_id: str, folder: str) -> Path:
     }
     with ydl(**opts) as y:
         y.download([f"https://api.soundcloud.com/tracks/{video_id}"])
-    path = Path(folder) / f"{video_id}.m4a"
+    files = list(Path(folder).glob(f"{video_id}.*"))
+    path = files[0] if files else Path(folder) / f"{video_id}.m4a"
     if not path.exists() or path.stat().st_size > MAX_BYTES:
         raise HTTPException(413, "Qo'shiq juda uzun yoki katta")
     return path

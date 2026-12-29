@@ -149,7 +149,7 @@ async def search(q: str = Query(..., min_length=1, max_length=100)):
 
 class Song(BaseModel):
     user_id: int
-    video_id: str = Field(pattern=r"^[A-Za-z0-9_-]{11}$")
+    video_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
     title: str = Field(max_length=300)
     channel: str = Field("", max_length=200)
 
@@ -229,7 +229,7 @@ async def fetch_chunk(video_id: str, start: int, end: int):
 
 @app.get("/stream/{video_id}")
 async def stream(video_id: str, request: Request, exp: int = 0, sig: str = ""):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", video_id):
         raise HTTPException(400, "Noto'g'ri ID")
     if exp < time.time() or not hmac.compare_digest(mac(f"{video_id}:{exp}").encode(), sig.encode()):
         raise HTTPException(403, "Havola eskirgan")
