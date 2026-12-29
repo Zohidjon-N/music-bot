@@ -130,7 +130,7 @@ async function sendToChat(t) {
   sending.add(t.id); render(); toast('Yuborilmoqda...');
   try {
     await api('/send-to-chat', 'POST', songBody(t));
-    sent.add(t.id); toast('Chatingizga yuborildi');
+    toast('Tayyorlanmoqda, chatga keladi');
   } catch (e) { toast(e.message); }
   sending.delete(t.id); render();
 }
@@ -169,7 +169,8 @@ async function search(q) {
   request = new AbortController();
   searchText = 'Qidirilmoqda...'; render();
   try {
-    const r = await fetch('/search?q=' + encodeURIComponent(q), {signal: request.signal});
+    const r = await fetch('/search?q=' + encodeURIComponent(q), {signal: request.signal,
+      headers: {'X-Init-Data': tg?.initData || ''}});
     if (!r.ok) throw new Error();
     results = (await r.json()).results;
     searchText = results.length ? '' : 'Hech narsa topilmadi. Boshqacha yozib ko\'ring.';

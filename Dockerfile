@@ -5,6 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-ENV PORT=8000 PYTHONUNBUFFERED=1
-EXPOSE 8000
+RUN useradd -u 1000 -m app && mkdir -p data && chown app data
+USER app
+ENV PYTHONUNBUFFERED=1 XDG_CACHE_HOME=/app/data/cache
 CMD ["bash", "start.sh"]

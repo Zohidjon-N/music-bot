@@ -3,8 +3,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
-import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -16,22 +16,13 @@ from dotenv import load_dotenv
 from fastapi import Header, HTTPException
 
 import db
+from ytdl import ydl
 
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN", "")
 MAX_BYTES = 49 * 1024 * 1024   # Bot API yuklash chegarasi 50 MB
-slots = asyncio.Semaphore(2)   # bir vaqtda ko'pi bilan 2 ta yuklash
+slots = asyncio.Semaphore(1)   # bitta yt-dlp joyi striming uchun bo'sh qoladi
 busy: set = set()
-
-# Render Secret File (/etc/secrets/cookies.txt) read-only bo'lgani uchun
-# uni yozish mumkin bo'lgan /tmp/cookies.txt ga nusxalaymiz
-COOKIE_FILE = None
-if os.path.exists("/etc/secrets/cookies.txt"):
-    shutil.copy("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
-    COOKIE_FILE = "/tmp/cookies.txt"
-elif os.path.exists("cookies.txt"):
-    COOKIE_FILE = "cookies.txt"
-
 
 def current_user(x_init_data: str = Header("")) -> int:
     """Telegram imzosini tekshiradi: boshqa odamning user_id sini yozib bo'lmaydi."""
@@ -52,16 +43,13 @@ def current_user(x_init_data: str = Header("")) -> int:
 
 def download(video_id: str, folder: str) -> Path:
     opts = {
-        "quiet": True, "noplaylist": True, "max_filesize": MAX_BYTES,
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "max_filesize": MAX_BYTES,
+        "format": "140/bestaudio[ext=m4a]",
         "outtmpl": f"{folder}/{video_id}.%(ext)s",
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1200"),
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
     }
-    if COOKIE_FILE:
-        opts["cookiefile"] = COOKIE_FILE
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
+    with ydl(**opts) as y:
+        y.download([f"https://www.youtube.com/watch?v={video_id}"])
     path = Path(folder) / f"{video_id}.m4a"
     if not path.exists() or path.stat().st_size > MAX_BYTES:
         raise HTTPException(413, "Qo'shiq juda uzun yoki katta")
@@ -108,3 +96,36 @@ async def deliver(user_id: int, video_id: str, title: str, channel: str):
         db.set_file_id(video_id, answer["result"].get("audio", {}).get("file_id"))
     finally:
         busy.discard(user_id)
+
+
+async def deliver_quietly(user_id: int, video_id: str, title: str, channel: str):
+    """Fonda yuboradi; xato bo'lsa foydalanuvchiga chatda xabar beradi."""
+    try:
+        await deliver(user_id, video_id, title, channel)
+    except Exception as e:
+        logging.exception("Yuborilmadi: %s", video_id)
+        text = e.detail if isinstance(e, HTTPException) else "Qo'shiqni yuborib bo'lmadi"
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                await client.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                                  data={"chat_id": user_id, "text": text})
+        except httpx.HTTPError:
+            logging.warning("Xabar yuborilmadi")   # tokenni logga yozmaymiz
+
+
+def mac(msg: str) -> str:
+    return hmac.new(TOKEN.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+
+BOT_KEY = mac("bot")
+
+
+def search_access(x_init_data: str = Header(""), x_bot_key: str = Header("")):
+    if not hmac.compare_digest(x_bot_key.encode(), BOT_KEY.encode()):
+        current_user(x_init_data)
+
+
+def signed(track: dict) -> dict:
+    """6 soat amal qiladigan imzolangan striming havolasi."""
+    vid, exp = track["id"], int(time.time()) + 6 * 3600
+    return {**track, "stream_url": f"/stream/{vid}?exp={exp}&sig={mac(f'{vid}:{exp}')}"}

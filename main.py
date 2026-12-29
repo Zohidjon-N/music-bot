@@ -1,38 +1,31 @@
 """FastAPI backend: qidiruv va diskka yozmasdan striming."""
 import asyncio
+import hmac
 import logging
-import os
 import re
 import time
-import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import yt_dlp
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
+from dotenv import load_dotenv
+
+load_dotenv()   # db va boshqa modullar .env ni o'qishidan oldin
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import db
 from search_utils import fuzzy_search, normalize_text
-from telegram_api import current_user, deliver
+from telegram_api import current_user, deliver_quietly, mac, search_access, signed
+from ytdl import ydl
 
 TTL = 3600            # kesh muddati: 1 soat
 MAX_ITEMS = 1000      # kesh cheksiz o'smasligi uchun
 CHUNK = 512 * 1024    # YouTube'dan bir martada olinadigan bo'lak
 INDEX = Path(__file__).parent / "static" / "index.html"
 log = logging.getLogger("music")
-
-# Render Secret File (/etc/secrets/cookies.txt) read-only bo'lgani uchun
-# uni yozish mumkin bo'lgan /tmp/cookies.txt ga nusxalaymiz
-COOKIE_FILE = None
-if os.path.exists("/etc/secrets/cookies.txt"):
-    shutil.copy("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
-    COOKIE_FILE = "/tmp/cookies.txt"
-elif os.path.exists("cookies.txt"):
-    COOKIE_FILE = "cookies.txt"
 
 search_cache: dict = {}   # so'rov -> (muddat, natijalar)
 stream_cache: dict = {}   # video_id -> (muddat, ma'lumot)
@@ -98,14 +91,12 @@ def yt_search(query: str) -> list:
 
 def yt_resolve(video_id: str) -> dict:
     opts = {
-        "quiet": True, "noplaylist": True, "skip_download": True,
+        "skip_download": True,
         # m4a iOS'da ham ijro etiladi; faqat oddiy HTTP formatlar
-        "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/best[protocol^=http]",
+        "format": "140/bestaudio[ext=m4a][protocol^=http]/18",
     }
-    if COOKIE_FILE:
-        opts["cookiefile"] = COOKIE_FILE
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+    with ydl(**opts) as y:
+        info = y.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
     mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm"}
     return {"url": info["url"], "headers": dict(info.get("http_headers") or {}),
             "mime": mime.get(info.get("ext"), "application/octet-stream")}
@@ -120,18 +111,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Music Mini App", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
-    expose_headers=["Content-Range", "Content-Length", "Accept-Ranges"],
-)
-
-
 @app.get("/")
 async def index():
     return FileResponse(INDEX)
 
 
-@app.get("/search")
+@app.get("/search", dependencies=[Depends(search_access)])
 async def search(q: str = Query(..., min_length=1, max_length=100)):
     key = normalize_text(q)
     if not key:
@@ -155,7 +140,7 @@ async def search(q: str = Query(..., min_length=1, max_length=100)):
                 library.pop(next(iter(library)))
     ids = {t["id"] for t in results}
     extra = [t for t in fuzzy_search(q, library) if t["id"] not in ids]
-    return {"results": results + extra}
+    return {"results": [signed(t) for t in results + extra]}
 
 
 class Song(BaseModel):
@@ -177,8 +162,7 @@ def same_user(user_id: int, real: int):
 @app.get("/favorites/{user_id}")
 def get_favorites(user_id: int, real: int = Depends(current_user)):
     same_user(user_id, real)
-    return {"results": [{**t, "stream_url": f"/stream/{t['id']}"}
-                        for t in db.list_favorites(user_id)]}
+    return {"results": [signed(t) for t in db.list_favorites(user_id)]}
 
 
 @app.post("/favorites")
@@ -196,24 +180,37 @@ def remove_favorite(user_id: int, video_id: str, real: int = Depends(current_use
     return {"ok": True}
 
 
-@app.post("/send-to-chat")
-async def send_to_chat(song: Song, real: int = Depends(current_user)):
+@app.post("/send-to-chat", status_code=202)
+async def send_to_chat(song: Song, tasks: BackgroundTasks, real: int = Depends(current_user)):
     same_user(song.user_id, real)
-    await deliver(real, song.video_id, song.title, song.channel)
+    tasks.add_task(deliver_quietly, real, song.video_id, song.title, song.channel)
     return {"ok": True}
+
+
+inflight: dict = {}
+
+
+async def resolve(video_id: str) -> dict:
+    """Bir qo'shiqqa parallel so'rovlar bitta extraction'ni kutadi."""
+    if info := cache_get(stream_cache, video_id):
+        return info
+    task = inflight.get(video_id)
+    if not task:
+        task = inflight[video_id] = asyncio.create_task(asyncio.to_thread(yt_resolve, video_id))
+        task.add_done_callback(lambda _: inflight.pop(video_id, None))
+    info = await asyncio.shield(task)
+    cache_set(stream_cache, video_id, info)
+    return info
 
 
 async def fetch_chunk(video_id: str, start: int, end: int):
     """[start, end] bo'lagini oladi. Havola eskirgan bo'lsa bir marta yangilaydi."""
     for attempt in range(2):
-        info = cache_get(stream_cache, video_id)
-        if info is None:
-            try:
-                info = await asyncio.to_thread(yt_resolve, video_id)
-            except Exception:
-                log.exception("yt-dlp xatosi")
-                raise HTTPException(502, "Audio havolasini olib bo'lmadi")
-            cache_set(stream_cache, video_id, info)
+        try:
+            info = await resolve(video_id)
+        except Exception:
+            log.exception("yt-dlp xatosi")
+            raise HTTPException(502, "Audio havolasini olib bo'lmadi")
         headers = {**info["headers"], "Range": f"bytes={start}-{end}",
                    "Accept-Encoding": "identity"}
         try:
@@ -227,9 +224,11 @@ async def fetch_chunk(video_id: str, start: int, end: int):
 
 
 @app.get("/stream/{video_id}")
-async def stream(video_id: str, request: Request):
+async def stream(video_id: str, request: Request, exp: int = 0, sig: str = ""):
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         raise HTTPException(400, "Noto'g'ri ID")
+    if exp < time.time() or not hmac.compare_digest(mac(f"{video_id}:{exp}").encode(), sig.encode()):
+        raise HTTPException(403, "Havola eskirgan")
     header = request.headers.get("range")
     m = re.fullmatch(r"bytes=(\d*)-(\d*)", header or "")
     first, last = m.groups() if m else ("", "")

@@ -2,3 +2,7 @@
 venv
 data
 __pycache__
+cookies.txt
+secrets/
+data/
+.git

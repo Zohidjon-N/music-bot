@@ -1,0 +1,29 @@
+services:
+  api:
+    build: .
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment:
+      COOKIES_FILE: /run/cookies.txt
+      DB_PATH: /app/data/music.db
+    volumes:
+      - data:/app/data
+      - ./secrets/cookies.txt:/run/cookies.txt:ro
+    restart: unless-stopped
+  bot:
+    build: .
+    command: python bot.py
+    env_file: .env
+    environment:
+      API_URL: http://api:8000
+    depends_on: [api]
+    restart: unless-stopped
+  caddy:
+    image: caddy:2
+    command: caddy reverse-proxy --from ${DOMAIN} --to api:8000
+    ports: ["80:80", "443:443"]
+    volumes: [caddy:/data]
+    restart: unless-stopped
+volumes:
+  data:
+  caddy:

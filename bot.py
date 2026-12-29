@@ -11,6 +11,8 @@ from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 from dotenv import load_dotenv
 
+from telegram_api import BOT_KEY
+
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").rstrip("/")
@@ -41,7 +43,8 @@ async def find(message: Message):
     wait = await message.answer("🔎 Qidirilmoqda...")
     try:
         async with httpx.AsyncClient(timeout=45) as client:
-            r = await client.get(f"{API_URL}/search", params={"q": query})
+            r = await client.get(f"{API_URL}/search", params={"q": query},
+                                 headers={"X-Bot-Key": BOT_KEY})
             r.raise_for_status()
             results = r.json()["results"][:8]
     except Exception:
