@@ -1,14 +1,11 @@
 import os
 import subprocess
+import spaces
 import uvicorn
 from main import app as fastapi_app
 
-try:
-    import spaces
-    @spaces.GPU
-    def _dummy():
-        pass
-except ImportError:
+@spaces.GPU
+def _dummy():
     pass
 
 # Agar HF Secret orqali COOKIES_TXT berilgan bo'lsa, /tmp/cookies.txt ga yozamiz
