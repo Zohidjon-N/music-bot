@@ -76,14 +76,18 @@ def yt_search(query: str) -> list:
     tracks = []
     for e in info.get("entries") or []:
         vid, duration = e.get("id"), e.get("duration")
-        if not vid or len(vid) != 11 or not duration:   # kanal va jonli efirlar
+        if not vid or not duration:
             continue
+        vid = str(vid)
+        thumb = e.get("thumbnail") or ""
+        if not thumb and e.get("thumbnails"):
+            thumb = e["thumbnails"][-1].get("url") or ""
         tracks.append({
             "id": vid,
             "title": e.get("title") or "Nomsiz",
-            "channel": e.get("channel") or e.get("uploader") or "",
+            "channel": e.get("uploader") or e.get("channel") or "",
             "duration": int(duration),
-            "thumbnail": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+            "thumbnail": thumb,
             "stream_url": f"/stream/{vid}",
         })
     return clean_results(query, tracks)[:15]
