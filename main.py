@@ -72,7 +72,7 @@ def clean_results(query: str, tracks: list) -> list:
 def yt_search(query: str) -> list:
     opts = {"quiet": True, "extract_flat": True, "skip_download": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch25:{refine(query)}", download=False)
+        info = ydl.extract_info(f"scsearch25:{refine(query)}", download=False)
     tracks = []
     for e in info.get("entries") or []:
         vid, duration = e.get("id"), e.get("duration")
@@ -93,11 +93,10 @@ def yt_resolve(video_id: str) -> dict:
     opts = {
         "skip_download": True,
         # m4a iOS'da ham ijro etiladi; faqat oddiy HTTP formatlar
-        "format": "140/bestaudio[ext=m4a][protocol^=http]/18",
-        "extractor_args": {"youtube": {"player_client": ["web_creator", "mweb", "tv"]}},
+        "format": "bestaudio[protocol^=http]/bestaudio/best",
     }
     with ydl(**opts) as y:
-        info = y.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        info = y.extract_info(f"https://api.soundcloud.com/tracks/{video_id}", download=False)
     mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm"}
     return {"url": info["url"], "headers": dict(info.get("http_headers") or {}),
             "mime": mime.get(info.get("ext"), "application/octet-stream")}

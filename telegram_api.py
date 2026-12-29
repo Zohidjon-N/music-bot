@@ -44,13 +44,12 @@ def current_user(x_init_data: str = Header("")) -> int:
 def download(video_id: str, folder: str) -> Path:
     opts = {
         "max_filesize": MAX_BYTES,
-        "format": "140/bestaudio[ext=m4a]",
-        "extractor_args": {"youtube": {"player_client": ["web_creator", "mweb", "tv"]}},
+        "format": "bestaudio/best",
         "outtmpl": f"{folder}/{video_id}.%(ext)s",
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1200"),
     }
     with ydl(**opts) as y:
-        y.download([f"https://www.youtube.com/watch?v={video_id}"])
+        y.download([f"https://api.soundcloud.com/tracks/{video_id}"])
     path = Path(folder) / f"{video_id}.m4a"
     if not path.exists() or path.stat().st_size > MAX_BYTES:
         raise HTTPException(413, "Qo'shiq juda uzun yoki katta")
