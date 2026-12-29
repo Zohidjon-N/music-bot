@@ -1,6 +1,7 @@
 """FastAPI backend: qidiruv va diskka yozmasdan striming."""
 import asyncio
 import logging
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -22,6 +23,13 @@ MAX_ITEMS = 1000      # kesh cheksiz o'smasligi uchun
 CHUNK = 512 * 1024    # YouTube'dan bir martada olinadigan bo'lak
 INDEX = Path(__file__).parent / "static" / "index.html"
 log = logging.getLogger("music")
+
+# Render Secret File (/etc/secrets/cookies.txt) yoki lokal cookies.txt
+COOKIE_FILE = (
+    "/etc/secrets/cookies.txt"
+    if os.path.exists("/etc/secrets/cookies.txt")
+    else ("cookies.txt" if os.path.exists("cookies.txt") else None)
+)
 
 search_cache: dict = {}   # so'rov -> (muddat, natijalar)
 stream_cache: dict = {}   # video_id -> (muddat, ma'lumot)
@@ -67,6 +75,8 @@ def clean_results(query: str, tracks: list) -> list:
 
 def yt_search(query: str) -> list:
     opts = {"quiet": True, "extract_flat": True, "skip_download": True}
+    if COOKIE_FILE:
+        opts["cookiefile"] = COOKIE_FILE
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch25:{refine(query)}", download=False)
     tracks = []
@@ -91,6 +101,8 @@ def yt_resolve(video_id: str) -> dict:
         # m4a iOS'da ham ijro etiladi; faqat oddiy HTTP formatlar
         "format": "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/best[protocol^=http]",
     }
+    if COOKIE_FILE:
+        opts["cookiefile"] = COOKIE_FILE
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
     mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm"}
