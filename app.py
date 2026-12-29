@@ -3,6 +3,7 @@ import subprocess
 import time
 import gradio as gr
 import spaces
+from starlette.responses import Response
 from main import app as fastapi_app
 
 @spaces.GPU
@@ -26,25 +27,19 @@ with gr.Blocks() as demo:
     out = gr.Textbox(visible=False)
     btn.click(fn=_dummy, outputs=out)
 
-# 4. Gradio serverini ishga tushirishdan OLDIN, Starlette middleware orqali /miniapp ni fastapi_app ga yo'naltiramiz
-app, local_url, share_url = demo.launch(
-    server_name="0.0.0.0",
-    server_port=7860,
-    prevent_thread_lock=True
-)
+# 4. Middleware ni demo.launch() dan OLDIN qo'shamiz!
+demo.queue()
+app = gr.routes.App.create_app(demo)
 
-# Middleware barcha route keshlaridan OLDIN ishlaydi!
 @app.middleware("http")
 async def route_miniapp(request, call_next):
     path = request.url.path
     if path.startswith("/miniapp"):
-        # /miniapp prefiksini olib tashlab, fastapi_app ga uzatamiz
         scope = dict(request.scope)
         new_path = path[len("/miniapp"):] or "/"
         scope["path"] = new_path
         scope["raw_path"] = new_path.encode()
-        
-        from starlette.responses import Response
+
         status_code = 200
         headers = []
         body_parts = []
@@ -61,9 +56,13 @@ async def route_miniapp(request, call_next):
         return Response(
             content=b"".join(body_parts),
             status_code=status_code,
-            headers={k.decode(): v.decode() for k, v in headers}
+            headers={k.decode(): v.decode() for k, v in headers},
         )
     return await call_next(request)
 
-while True:
-    time.sleep(60)
+# Serverni ishga tushirish (ssr_mode=False — Node proxy aralashmasligi uchun)
+demo.launch(
+    server_name="0.0.0.0",
+    server_port=7860,
+    ssr_mode=False,
+)
