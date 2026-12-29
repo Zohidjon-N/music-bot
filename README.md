@@ -1,3 +1,13 @@
+---
+title: Music Bot
+emoji: 🎵
+colorFrom: blue
+colorTo: purple
+sdk: gradio
+app_file: app.py
+pinned: false
+---
+
 # 🎵 MusicPlay — Telegram Music Bot & Mini App
 
 Musiqani server diskiga saqlamasdan (**zero-storage**) to'g'ridan-to'g'ri striming qiladigan zamonaviy Telegram bot va Mini App pleyer.
