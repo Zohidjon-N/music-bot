@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -24,12 +25,14 @@ CHUNK = 512 * 1024    # YouTube'dan bir martada olinadigan bo'lak
 INDEX = Path(__file__).parent / "static" / "index.html"
 log = logging.getLogger("music")
 
-# Render Secret File (/etc/secrets/cookies.txt) yoki lokal cookies.txt
-COOKIE_FILE = (
-    "/etc/secrets/cookies.txt"
-    if os.path.exists("/etc/secrets/cookies.txt")
-    else ("cookies.txt" if os.path.exists("cookies.txt") else None)
-)
+# Render Secret File (/etc/secrets/cookies.txt) read-only bo'lgani uchun
+# uni yozish mumkin bo'lgan /tmp/cookies.txt ga nusxalaymiz
+COOKIE_FILE = None
+if os.path.exists("/etc/secrets/cookies.txt"):
+    shutil.copy("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
+    COOKIE_FILE = "/tmp/cookies.txt"
+elif os.path.exists("cookies.txt"):
+    COOKIE_FILE = "cookies.txt"
 
 search_cache: dict = {}   # so'rov -> (muddat, natijalar)
 stream_cache: dict = {}   # video_id -> (muddat, ma'lumot)
@@ -75,8 +78,6 @@ def clean_results(query: str, tracks: list) -> list:
 
 def yt_search(query: str) -> list:
     opts = {"quiet": True, "extract_flat": True, "skip_download": True}
-    if COOKIE_FILE:
-        opts["cookiefile"] = COOKIE_FILE
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch25:{refine(query)}", download=False)
     tracks = []
