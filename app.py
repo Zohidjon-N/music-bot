@@ -1,6 +1,5 @@
 import os
 import subprocess
-import time
 import gradio as gr
 import spaces
 from starlette.responses import Response
@@ -27,18 +26,23 @@ with gr.Blocks() as demo:
     out = gr.Textbox(visible=False)
     btn.click(fn=_dummy, outputs=out)
 
-# 4. Middleware ni demo.launch() dan OLDIN qo'shamiz!
 demo.queue()
 app = gr.routes.App.create_app(demo)
 
+FASTAPI_PREFIXES = ("/miniapp", "/search", "/favorites", "/send-to-chat", "/stream", "/static")
+
 @app.middleware("http")
-async def route_miniapp(request, call_next):
+async def route_to_fastapi(request, call_next):
     path = request.url.path
-    if path.startswith("/miniapp"):
+    if path.startswith(FASTAPI_PREFIXES):
         scope = dict(request.scope)
-        new_path = path[len("/miniapp"):] or "/"
+        if path.startswith("/miniapp"):
+            new_path = path[len("/miniapp"):] or "/"
+        else:
+            new_path = path
         scope["path"] = new_path
         scope["raw_path"] = new_path.encode()
+        scope["root_path"] = ""
 
         status_code = 200
         headers = []
@@ -60,7 +64,6 @@ async def route_miniapp(request, call_next):
         )
     return await call_next(request)
 
-# Serverni ishga tushirish (ssr_mode=False — Node proxy aralashmasligi uchun)
 demo.launch(
     server_name="0.0.0.0",
     server_port=7860,
