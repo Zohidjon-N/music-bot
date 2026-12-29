@@ -16,7 +16,7 @@ def _dummy():
 
 # 1. E kākau iā COOKIES_TXT i loko o /tmp/cookies.txt
 cookies = os.getenv("COOKIES_TXT", "")
-if cookies:
+if False and cookies:
     with open("/tmp/cookies.txt", "w", encoding="utf-8") as f:
         f.write(cookies)
     os.environ["COOKIES_FILE"] = "/tmp/cookies.txt"
