@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -21,6 +22,15 @@ TOKEN = os.getenv("BOT_TOKEN", "")
 MAX_BYTES = 49 * 1024 * 1024   # Bot API yuklash chegarasi 50 MB
 slots = asyncio.Semaphore(2)   # bir vaqtda ko'pi bilan 2 ta yuklash
 busy: set = set()
+
+# Render Secret File (/etc/secrets/cookies.txt) read-only bo'lgani uchun
+# uni yozish mumkin bo'lgan /tmp/cookies.txt ga nusxalaymiz
+COOKIE_FILE = None
+if os.path.exists("/etc/secrets/cookies.txt"):
+    shutil.copy("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
+    COOKIE_FILE = "/tmp/cookies.txt"
+elif os.path.exists("cookies.txt"):
+    COOKIE_FILE = "cookies.txt"
 
 
 def current_user(x_init_data: str = Header("")) -> int:
@@ -48,6 +58,8 @@ def download(video_id: str, folder: str) -> Path:
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1200"),
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
     }
+    if COOKIE_FILE:
+        opts["cookiefile"] = COOKIE_FILE
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
     path = Path(folder) / f"{video_id}.m4a"
