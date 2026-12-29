@@ -3,6 +3,7 @@ import subprocess
 import threading
 import time
 import gradio as gr
+import httpx
 import spaces
 import uvicorn
 from fastapi.responses import FileResponse
@@ -23,14 +24,14 @@ if cookies:
 # 2. E hoʻomaka i ka bot ma ke kua
 subprocess.Popen(["python", "bot.py"])
 
-# 3. E hoʻomaka iā FastAPI ma ka port 8000
+# 3. E hoʻomaka iā FastAPI ma ka port 8000 (me kona lifespan piha!)
 def run_fastapi():
     uvicorn.run(fastapi_app, host="127.0.0.1", port=8000)
 
 threading.Thread(target=run_fastapi, daemon=True).start()
 time.sleep(2)
 
-# 4. E hoʻopili i ka middleware i ka wā e hana ai ʻo Gradio i ka app
+# 4. E hoʻopili i ka middleware ma Gradio no ka proxy ʻana i ka port 8000
 _orig_create_app = gr.routes.App.create_app
 FASTAPI_PREFIXES = ("/miniapp", "/search", "/favorites", "/send-to-chat", "/stream", "/static")
 
@@ -45,28 +46,33 @@ def _patched_create_app(*args, **kwargs):
             if new_path == "/":
                 return FileResponse(INDEX)
 
-            scope = dict(request.scope)
-            scope["path"] = new_path
-            scope["raw_path"] = new_path.encode()
-            scope["root_path"] = ""
+            query = request.url.query
+            target_url = f"http://127.0.0.1:8000{new_path}"
+            if query:
+                target_url = f"{target_url}?{query}"
 
-            status_code = 200
-            headers = []
-            body_parts = []
+            body = await request.body()
+            headers = {
+                k: v for k, v in request.headers.items()
+                if k.lower() not in ("host", "content-length")
+            }
 
-            async def send(message):
-                nonlocal status_code, headers
-                if message["type"] == "http.response.start":
-                    status_code = message["status"]
-                    headers = message.get("headers", [])
-                elif message["type"] == "http.response.body":
-                    body_parts.append(message.get("body", b""))
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                upstream = await client.request(
+                    method=request.method,
+                    url=target_url,
+                    headers=headers,
+                    content=body,
+                )
 
-            await fastapi_app(scope, request.receive, send)
+            resp_headers = {
+                k: v for k, v in upstream.headers.items()
+                if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
+            }
             return Response(
-                content=b"".join(body_parts),
-                status_code=status_code,
-                headers={k.decode(): v.decode() for k, v in headers},
+                content=upstream.content,
+                status_code=upstream.status_code,
+                headers=resp_headers,
             )
         return await call_next(request)
 
