@@ -17,13 +17,14 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import db
+from audio_fallback import get_youtube_audio_stream, search_youtube_piped
 from search_utils import fuzzy_search, normalize_text
 from telegram_api import current_user, deliver_quietly, mac, search_access, signed
 from ytdl import ydl
 
 TTL = 3600            # kesh muddati: 1 soat
 MAX_ITEMS = 1000      # kesh cheksiz o'smasligi uchun
-CHUNK = 512 * 1024    # YouTube'dan bir martada olinadigan bo'lak
+CHUNK = 512 * 1024    # Bir martada olinadigan bo'lak
 INDEX = Path(__file__).parent / "static" / "index.html"
 log = logging.getLogger("music")
 
@@ -69,7 +70,13 @@ def clean_results(query: str, tracks: list) -> list:
     return good
 
 
+def is_youtube_id(video_id: str) -> bool:
+    """YouTube ID odatda 11 ta belgidan iborat va faqat raqam emas."""
+    return len(video_id) == 11 and not video_id.isdigit()
+
+
 def yt_search(query: str) -> list:
+    """Zaxira (fallback): SoundCloud orqali qidiruv."""
     opts = {"quiet": True, "extract_flat": True, "skip_download": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"scsearch25:{refine(query)}", download=False)
@@ -93,10 +100,35 @@ def yt_search(query: str) -> list:
     return clean_results(query, tracks)[:15]
 
 
-def yt_resolve(video_id: str) -> dict:
+async def hybrid_search(query: str) -> list:
+    """Avval Piped (YouTube rasmiy treklari), bo'lmasa SoundCloud."""
+    tracks = []
+    try:
+        piped_items = await search_youtube_piped(query, limit=15)
+        for item in piped_items:
+            vid = str(item["id"])
+            tracks.append({
+                "id": vid,
+                "title": item.get("title") or "Nomsiz",
+                "channel": item.get("artist") or "",
+                "duration": int(item.get("duration") or 0),
+                "thumbnail": item.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+                "stream_url": f"/stream/{vid}",
+            })
+        tracks = clean_results(query, tracks)
+    except Exception:
+        log.exception("Piped qidiruvida xatolik")
+
+    # Agar Piped ishlamasa yoki hech narsa topmasa -> SoundCloud
+    if not tracks:
+        tracks = await asyncio.to_thread(yt_search, query)
+    return tracks[:15]
+
+
+def sc_resolve(video_id: str) -> dict:
+    """SoundCloud ID dan audio URL olish."""
     opts = {
         "skip_download": True,
-        # m4a iOS'da ham ijro etiladi; faqat oddiy HTTP formatlar
         "format": "bestaudio[protocol^=http]/bestaudio/best",
     }
     with ydl(**opts) as y:
@@ -104,6 +136,20 @@ def yt_resolve(video_id: str) -> dict:
     mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm"}
     return {"url": info["url"], "headers": dict(info.get("http_headers") or {}),
             "mime": mime.get(info.get("ext"), "application/octet-stream")}
+
+
+async def yt_or_sc_resolve(video_id: str) -> dict:
+    """YouTube ID bo'lsa Cobalt/Piped orqali, SoundCloud ID bo'lsa yt-dlp orqali yechadi."""
+    if is_youtube_id(video_id):
+        url = await get_youtube_audio_stream(video_id)
+        if not url:
+            raise RuntimeError("Cobalt va Piped audio bermadi")
+        return {
+            "url": url,
+            "headers": {"User-Agent": "Mozilla/5.0"},
+            "mime": "audio/mpeg",
+        }
+    return await asyncio.to_thread(sc_resolve, video_id)
 
 
 @asynccontextmanager
@@ -115,6 +161,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Music Mini App", lifespan=lifespan)
+
+
 @app.get("/")
 async def index():
     return FileResponse(INDEX)
@@ -128,14 +176,14 @@ async def search(q: str = Query(..., min_length=1, max_length=100)):
     results = cache_get(search_cache, key)
     if results is None:
         try:
-            results = await asyncio.to_thread(yt_search, q.strip())
+            results = await hybrid_search(q.strip())
             if not results and key != q.strip().lower():
-                results = await asyncio.to_thread(yt_search, key)
+                results = await hybrid_search(key)
         except Exception:
             log.exception("Qidiruv xatosi")
             results = []
             if not fuzzy_search(q, library):
-                raise HTTPException(502, "YouTube qidiruvi ishlamadi")
+                raise HTTPException(502, "Musiqa qidiruvi ishlamadi")
         if results:
             cache_set(search_cache, key, results)
             for t in results:
@@ -200,7 +248,7 @@ async def resolve(video_id: str) -> dict:
         return info
     task = inflight.get(video_id)
     if not task:
-        task = inflight[video_id] = asyncio.create_task(asyncio.to_thread(yt_resolve, video_id))
+        task = inflight[video_id] = asyncio.create_task(yt_or_sc_resolve(video_id))
         task.add_done_callback(lambda _: inflight.pop(video_id, None))
     info = await asyncio.shield(task)
     cache_set(stream_cache, video_id, info)
@@ -213,7 +261,7 @@ async def fetch_chunk(video_id: str, start: int, end: int):
         try:
             info = await resolve(video_id)
         except Exception:
-            log.exception("yt-dlp xatosi")
+            log.exception("Audio resolve xatosi")
             raise HTTPException(502, "Audio havolasini olib bo'lmadi")
         headers = {**info["headers"], "Range": f"bytes={start}-{end}",
                    "Accept-Encoding": "identity"}
@@ -224,7 +272,7 @@ async def fetch_chunk(video_id: str, start: int, end: int):
         if r is not None and r.status_code in (206, 416):
             return r, info
         stream_cache.pop(video_id, None)
-    raise HTTPException(502, "YouTube audio bermadi")
+    raise HTTPException(502, "Audio serveri javob bermadi")
 
 
 @app.get("/stream/{video_id}")
