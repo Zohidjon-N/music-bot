@@ -24,6 +24,7 @@ def seconds(iso: str) -> int:
 async def search(client: httpx.AsyncClient, query: str) -> list:
     key = os.getenv("YOUTUBE_API_KEY")
     if not key:
+        logging.warning("YOUTUBE_API_KEY yo'q: YouTube qidiruvi o'chiq")
         return []
     cached = db.cache_get(query.lower())   # kvota: kuniga 100 ta qidiruv
     if cached:

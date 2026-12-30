@@ -21,7 +21,7 @@ import youtube_api
 from search_utils import fuzzy_search, normalize_text
 from telegram_api import current_user, deliver_quietly, mac, search_access, signed
 from youtube_api import is_youtube_id
-from ytdl import ydl
+from ytdl import UNAVAILABLE, is_permanent, ydl
 
 TTL = 3600            # kesh muddati: 1 soat
 MAX_ITEMS = 1000      # kesh cheksiz o'smasligi uchun
@@ -109,6 +109,8 @@ async def find_tracks(query: str, with_youtube: bool = False) -> list:
     except Exception as e:
         log.warning("SoundCloud qidiruvi: %r", e)
         sc, error = [], e
+    blocked = db.blocked_ids()
+    sc = [t for t in sc if t["id"] not in blocked]
     good = [t for t in sc if is_match(query, t)]
     if good and not with_youtube:
         return good[:12]        # YouTube kvotasi sarflanmaydi
@@ -162,7 +164,8 @@ async def search(q: str = Query(..., min_length=1, max_length=100), yt: bool = F
             results = []
             if not fuzzy_search(q, library):
                 raise HTTPException(502, "Musiqa qidiruvi ishlamadi")
-        if results:
+        # YouTube so'ralgan, lekin kelmagan bo'lsa keshlamaymiz
+        if results and (not yt or any(is_youtube_id(t["id"]) for t in results)):
             cache_set(search_cache, cache_key, results)
             for t in results:
                 library[t["id"]] = t
@@ -170,7 +173,8 @@ async def search(q: str = Query(..., min_length=1, max_length=100), yt: bool = F
                 library.pop(next(iter(library)))
     ids = {t["id"] for t in results}
     extra = [t for t in fuzzy_search(q, library) if t["id"] not in ids]
-    return {"results": [signed(t) for t in results + extra]}
+    blocked = db.blocked_ids()
+    return {"results": [signed(t) for t in results + extra if t["id"] not in blocked]}
 
 
 class Song(BaseModel):
@@ -216,6 +220,8 @@ def remove_favorite(user_id: int, video_id: str, real: int = Depends(current_use
 @router.post("/send-to-chat", status_code=202)
 async def send_to_chat(song: Song, tasks: BackgroundTasks, real: int = Depends(current_user)):
     same_user(song.user_id, real)
+    if not db.get_file_id(song.video_id):
+        check_blocked(song.video_id)
     tasks.add_task(deliver_quietly, real, song.video_id, song.title, song.channel)
     return {"ok": True}
 
@@ -223,15 +229,28 @@ async def send_to_chat(song: Song, tasks: BackgroundTasks, real: int = Depends(c
 inflight: dict = {}
 
 
+def check_blocked(video_id: str):
+    if video_id in db.blocked_ids():
+        raise HTTPException(422, UNAVAILABLE)
+
+
 async def resolve(video_id: str) -> dict:
     """Bir qo'shiqqa parallel so'rovlar bitta extraction'ni kutadi."""
+    check_blocked(video_id)
     if info := cache_get(stream_cache, video_id):
         return info
     task = inflight.get(video_id)
     if not task:
         task = inflight[video_id] = asyncio.create_task(asyncio.to_thread(sc_resolve, video_id))
         task.add_done_callback(lambda _: inflight.pop(video_id, None))
-    info = await asyncio.shield(task)
+    try:
+        info = await asyncio.shield(task)
+    except Exception as e:
+        if not is_permanent(e):
+            raise
+        db.block(video_id)
+        log.warning("Trek mavjud emas (DRM/preview): %s", video_id)
+        raise HTTPException(422, UNAVAILABLE)
     cache_set(stream_cache, video_id, info)
     return info
 
@@ -241,6 +260,8 @@ async def fetch_chunk(video_id: str, start: int, end: int):
     for attempt in range(2):
         try:
             info = await resolve(video_id)
+        except HTTPException:
+            raise
         except Exception:
             log.exception("Audio resolve xatosi")
             raise HTTPException(502, "Audio havolasini olib bo'lmadi")
@@ -266,6 +287,8 @@ async def stream(video_id: str, request: Request, exp: int = 0, sig: str = ""):
         raise HTTPException(404, "YouTube treklari pleyerning o'zida ijro etiladi")
     try:
         info = await resolve(video_id)
+    except HTTPException:
+        raise
     except Exception:
         log.exception("Audio resolve xatosi")
         raise HTTPException(502, "Audio havolasini olib bo'lmadi")
@@ -326,7 +349,8 @@ async def playlist(video_id: str, info: dict) -> Response:
         raise HTTPException(502, "Audio serveri javob bermadi")
     text, base = r.text, str(r.url)
     if "#EXT-X-KEY" in text and "METHOD=NONE" not in text:
-        raise HTTPException(403, "Bu trek himoyalangan")
+        db.block(video_id)
+        raise HTTPException(422, UNAVAILABLE)
     lines = []
     for line in text.splitlines():
         if line and not line.startswith("#"):

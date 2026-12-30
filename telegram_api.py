@@ -17,7 +17,7 @@ from fastapi import Header, HTTPException
 
 import db
 from youtube_api import is_youtube_id
-from ytdl import ydl
+from ytdl import UNAVAILABLE, is_permanent, ydl
 
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN", "")
@@ -95,6 +95,8 @@ async def deliver(user_id: int, video_id: str, title: str, channel: str):
         if is_youtube_id(video_id):          # YouTube'dan yuklamaymiz, havola yuboramiz
             await send_link(user_id, f"🔗 {title}\nhttps://youtu.be/{video_id}")
             return
+        if video_id in db.blocked_ids():
+            raise HTTPException(422, UNAVAILABLE)
         async with slots:
             # papka blokdan chiqishda fayl bilan birga o'chadi
             with tempfile.TemporaryDirectory() as folder:
@@ -102,7 +104,11 @@ async def deliver(user_id: int, video_id: str, title: str, channel: str):
                     path = await asyncio.to_thread(download, video_id, folder)
                 except HTTPException:
                     raise
-                except Exception:
+                except Exception as e:
+                    if is_permanent(e):
+                        db.block(video_id)
+                        raise HTTPException(422, UNAVAILABLE)
+                    logging.exception("Yuklash xatosi: %s", video_id)
                     raise HTTPException(502, "Audioni yuklab bo'lmadi")
                 with path.open("rb") as f:
                     answer = await send_audio(data, {"audio": (path.name, f, "audio/mpeg" if path.suffix == ".mp3" else "audio/mp4")})
@@ -117,9 +123,13 @@ async def deliver_quietly(user_id: int, video_id: str, title: str, channel: str)
     """Fonda yuboradi; xato bo'lsa foydalanuvchiga chatda xabar beradi."""
     try:
         await deliver(user_id, video_id, title, channel)
-    except Exception as e:
+    except HTTPException as e:
+        logging.warning("Yuborilmadi %s: %s", video_id, e.detail)   # tracebacksiz
+        text = e.detail
+        await send_link(user_id, text)
+    except Exception:
         logging.exception("Yuborilmadi: %s", video_id)
-        text = e.detail if isinstance(e, HTTPException) else "Qo'shiqni yuborib bo'lmadi"
+        text = "Qo'shiqni yuborib bo'lmadi"
         await send_link(user_id, text)
 
 

@@ -21,3 +21,12 @@ def ydl(**opts):
         with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True,
                                "socket_timeout": 20, **opts}) as y:
             yield y
+
+
+UNAVAILABLE = "Bu trek SoundCloud'da himoyalangan (DRM) yoki to'liq emas"
+
+
+def is_permanent(error: Exception) -> bool:
+    """Qayta urinishdan foyda yo'q xatolar."""
+    text = str(error)
+    return "DRM protected" in text or "Requested format is not available" in text

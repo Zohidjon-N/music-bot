@@ -22,6 +22,7 @@ def init():
         PRIMARY KEY(user_id, video_id))""")
     # sevimli bo'lmagan qo'shiqlarning file_id si ham saqlanishi uchun
     run("CREATE TABLE IF NOT EXISTS cache(q TEXT PRIMARY KEY, data TEXT, at INTEGER)")
+    run("CREATE TABLE IF NOT EXISTS blocked(video_id TEXT PRIMARY KEY, at INTEGER)")
     run("CREATE TABLE IF NOT EXISTS files(video_id TEXT PRIMARY KEY, file_id TEXT)")
 
 
@@ -60,3 +61,12 @@ def cache_get(q, ttl=7 * 86400):
 
 def cache_set(q, data):
     run("INSERT OR REPLACE INTO cache VALUES(?,?,strftime('%s','now'))", (q, data))
+
+
+def block(video_id):
+    run("INSERT OR REPLACE INTO blocked VALUES(?, strftime('%s','now'))", (video_id,))
+
+
+def blocked_ids(ttl=7 * 86400) -> set:
+    rows = run("SELECT video_id FROM blocked WHERE at > strftime('%s','now') - ?", (ttl,))
+    return {r["video_id"] for r in rows}
