@@ -1,95 +1,74 @@
+"""Hugging Face Spaces (ZeroGPU) kirish nuqtasi: bitta jarayon, bot webhook orqali."""
+import spaces  # birinchi import bo'lishi kerak
+
+import asyncio
+import hmac
+import logging
 import os
-import subprocess
-import threading
 import time
+
+os.environ.setdefault("GRADIO_SSR_MODE", "false")
+os.environ["API_URL"] = "http://127.0.0.1:7860"
+HOST = os.getenv("SPACE_HOST", "").split(",")[0]
+if HOST:
+    os.environ.setdefault("WEBAPP_URL", f"https://{HOST}")
+if os.path.isdir("/data") and os.access("/data", os.W_OK):
+    os.environ.setdefault("DB_PATH", "/data/music.db")   # doimiy xotira ulangan bo'lsa
+
 import gradio as gr
 import httpx
-import spaces
-import uvicorn
-from fastapi.responses import FileResponse
-from starlette.responses import Response
-from main import app as fastapi_app, INDEX
+from aiogram import Bot
+from fastapi import Header, HTTPException, Request
+
+from bot import TOKEN, dp
+from main import router
+from telegram_api import mac
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+SECRET = mac("webhook")
+app = gr.Server()
+app.include_router(router)
+tasks: set = set()
+bot = None
+
 
 @spaces.GPU
-def _dummy():
-    return "OK"
+def gpu_stub():
+    """ZeroGPU ishga tushishda kamida bitta GPU funksiya talab qiladi."""
+    return "ok"
 
-# 1. E kākau iā COOKIES_TXT i loko o /tmp/cookies.txt
-cookies = os.getenv("COOKIES_TXT", "")
-if False and cookies:
-    with open("/tmp/cookies.txt", "w", encoding="utf-8") as f:
-        f.write(cookies)
-    os.environ["COOKIES_FILE"] = "/tmp/cookies.txt"
 
-# 2. E hoʻomaka i ka bot ma ke kua
-subprocess.Popen(["python", "bot.py"])
+app.api(name="gpu_stub")(gpu_stub)
 
-# 3. E hoʻomaka iā FastAPI ma ka port 8000 (me kona lifespan piha!)
-def run_fastapi():
-    uvicorn.run(fastapi_app, host="127.0.0.1", port=8000)
 
-threading.Thread(target=run_fastapi, daemon=True).start()
-time.sleep(2)
+@app.post("/tg/webhook")
+async def webhook(request: Request, x_telegram_bot_api_secret_token: str = Header("")):
+    global bot
+    if not hmac.compare_digest(x_telegram_bot_api_secret_token.encode(), SECRET.encode()):
+        raise HTTPException(403)
+    bot = bot or Bot(TOKEN)
+    # Telegram'ga darhol javob beramiz, aks holda update'ni qayta yuboradi
+    task = asyncio.create_task(dp.feed_raw_update(bot, await request.json()))
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return {"ok": True}
 
-# 4. E hoʻopili i ka middleware ma Gradio no ka proxy ʻana i ka port 8000
-_orig_create_app = gr.routes.App.create_app
-FASTAPI_PREFIXES = ("/miniapp", "/search", "/favorites", "/send-to-chat", "/stream", "/static")
 
-def _patched_create_app(*args, **kwargs):
-    app = _orig_create_app(*args, **kwargs)
+def set_webhook():
+    if not (TOKEN and HOST):
+        logging.warning("BOT_TOKEN yoki SPACE_HOST yo'q: webhook o'rnatilmadi")
+        return
+    try:
+        r = httpx.post(f"https://api.telegram.org/bot{TOKEN}/setWebhook", timeout=30,
+                       json={"url": f"https://{HOST}/tg/webhook", "secret_token": SECRET,
+                             "allowed_updates": ["message"]})
+        logging.info("setWebhook: %s", r.json().get("description"))
+    except (httpx.HTTPError, ValueError) as e:
+        logging.error("setWebhook ishlamadi: %s", type(e).__name__)
 
-    @app.middleware("http")
-    async def route_to_fastapi(request, call_next):
-        path = request.url.path
-        if path.startswith(FASTAPI_PREFIXES):
-            new_path = path[len("/miniapp"):] or "/" if path.startswith("/miniapp") else path
-            if new_path == "/":
-                return FileResponse(INDEX)
 
-            query = request.url.query
-            target_url = f"http://127.0.0.1:8000{new_path}"
-            if query:
-                target_url = f"{target_url}?{query}"
-
-            body = await request.body()
-            headers = {
-                k: v for k, v in request.headers.items()
-                if k.lower() not in ("host", "content-length")
-            }
-
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                upstream = await client.request(
-                    method=request.method,
-                    url=target_url,
-                    headers=headers,
-                    content=body,
-                )
-
-            resp_headers = {
-                k: v for k, v in upstream.headers.items()
-                if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
-            }
-            return Response(
-                content=upstream.content,
-                status_code=upstream.status_code,
-                headers=resp_headers,
-            )
-        return await call_next(request)
-
-    return app
-
-gr.routes.App.create_app = _patched_create_app
-
-# 5. ʻO ka polokalamu Gradio no ZeroGPU
-with gr.Blocks() as demo:
-    gr.Markdown("## 🎵 Music Bot API is Running")
-    btn = gr.Button("GPU Check", visible=False)
-    out = gr.Textbox(visible=False)
-    btn.click(fn=_dummy, outputs=out)
-
-demo.queue()
-demo.launch(
-    server_name="0.0.0.0",
-    server_port=7860,
-    ssr_mode=False,
-)
+app.launch(server_name="0.0.0.0", server_port=7860, prevent_thread_lock=True)
+set_webhook()
+while True:
+    time.sleep(3600)

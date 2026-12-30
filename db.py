@@ -21,6 +21,7 @@ def init():
         thumbnail TEXT, file_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(user_id, video_id))""")
     # sevimli bo'lmagan qo'shiqlarning file_id si ham saqlanishi uchun
+    run("CREATE TABLE IF NOT EXISTS cache(q TEXT PRIMARY KEY, data TEXT, at INTEGER)")
     run("CREATE TABLE IF NOT EXISTS files(video_id TEXT PRIMARY KEY, file_id TEXT)")
 
 
@@ -50,3 +51,12 @@ def set_file_id(video_id, file_id):
     else:
         run("DELETE FROM files WHERE video_id=?", (video_id,))
     run("UPDATE favorites SET file_id=? WHERE video_id=?", (file_id, video_id))
+
+
+def cache_get(q, ttl=7 * 86400):
+    rows = run("SELECT data FROM cache WHERE q=? AND at > strftime('%s','now') - ?", (q, ttl))
+    return rows[0]["data"] if rows else None
+
+
+def cache_set(q, data):
+    run("INSERT OR REPLACE INTO cache VALUES(?,?,strftime('%s','now'))", (q, data))

@@ -4,11 +4,19 @@ emoji: 🎵
 colorFrom: blue
 colorTo: purple
 sdk: gradio
+sdk_version: 6.34.0
+python_version: 3.10.13
 app_file: app.py
 pinned: false
 ---
 
 # 🎵 MusicPlay — Telegram Music Bot & Mini App
+
+## Hugging Face sozlamalari
+- **Secrets:** `BOT_TOKEN`, `YOUTUBE_API_KEY` (YouTube Data API v3).
+- Space **public** bo'lishi kerak. Bot webhook orqali ishlaydi: boshqa joydagi (Render, lokal) botni o'chiring.
+- Sevimlilar saqlanib qolishi uchun `/data` ga doimiy xotira ulang.
+- YouTube treklari rasmiy pleyerda ijro etiladi, SoundCloud treklari server orqali.
 
 Musiqani server diskiga saqlamasdan (**zero-storage**) to'g'ridan-to'g'ri striming qiladigan zamonaviy Telegram bot va Mini App pleyer.
 

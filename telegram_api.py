@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from fastapi import Header, HTTPException
 
 import db
+from youtube_api import is_youtube_id
 from ytdl import ydl
 
 load_dotenv()
@@ -44,7 +45,7 @@ def current_user(x_init_data: str = Header("")) -> int:
 def download(video_id: str, folder: str) -> Path:
     opts = {
         "max_filesize": MAX_BYTES,
-        "format": "bestaudio/best",
+        "format": "bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]",
         "outtmpl": f"{folder}/{video_id}.%(ext)s",
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1200"),
     }
@@ -70,6 +71,15 @@ async def send_audio(data: dict, files=None) -> dict:
     return answer
 
 
+async def send_link(user_id: int, text: str):
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            await client.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                              data={"chat_id": user_id, "text": text})
+    except httpx.HTTPError:
+        logging.warning("Xabar yuborilmadi")   # tokenni logga yozmaymiz
+
+
 async def deliver(user_id: int, video_id: str, title: str, channel: str):
     if user_id in busy:
         raise HTTPException(429, "Oldingi qo'shiq hali yuborilmoqda")
@@ -81,6 +91,9 @@ async def deliver(user_id: int, video_id: str, title: str, channel: str):
             if (await send_audio({**data, "audio": file_id})).get("ok"):
                 return
             db.set_file_id(video_id, None)   # eskirgan file_id
+        if is_youtube_id(video_id):          # YouTube'dan yuklamaymiz, havola yuboramiz
+            await send_link(user_id, f"{title}\nhttps://youtu.be/{video_id}")
+            return
         async with slots:
             # papka blokdan chiqishda fayl bilan birga o'chadi
             with tempfile.TemporaryDirectory() as folder:
@@ -91,7 +104,7 @@ async def deliver(user_id: int, video_id: str, title: str, channel: str):
                 except Exception:
                     raise HTTPException(502, "Audioni yuklab bo'lmadi")
                 with path.open("rb") as f:
-                    answer = await send_audio(data, {"audio": (path.name, f, "audio/mp4")})
+                    answer = await send_audio(data, {"audio": (path.name, f, "audio/mpeg" if path.suffix == ".mp3" else "audio/mp4")})
         if not answer.get("ok"):
             raise HTTPException(502, "Telegram audioni qabul qilmadi")
         db.set_file_id(video_id, answer["result"].get("audio", {}).get("file_id"))
@@ -106,12 +119,7 @@ async def deliver_quietly(user_id: int, video_id: str, title: str, channel: str)
     except Exception as e:
         logging.exception("Yuborilmadi: %s", video_id)
         text = e.detail if isinstance(e, HTTPException) else "Qo'shiqni yuborib bo'lmadi"
-        try:
-            async with httpx.AsyncClient(timeout=20) as client:
-                await client.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                                  data={"chat_id": user_id, "text": text})
-        except httpx.HTTPError:
-            logging.warning("Xabar yuborilmadi")   # tokenni logga yozmaymiz
+        await send_link(user_id, text)
 
 
 def mac(msg: str) -> str:

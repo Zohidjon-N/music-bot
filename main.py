@@ -4,22 +4,23 @@ import hmac
 import logging
 import re
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote, urljoin
 
 import httpx
 import yt_dlp
 from dotenv import load_dotenv
 
 load_dotenv()   # db va boshqa modullar .env ni o'qishidan oldin
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import db
-from audio_fallback import get_youtube_audio_stream, search_youtube_piped
+import youtube_api
 from search_utils import fuzzy_search, normalize_text
 from telegram_api import current_user, deliver_quietly, mac, search_access, signed
+from youtube_api import is_youtube_id
 from ytdl import ydl
 
 TTL = 3600            # kesh muddati: 1 soat
@@ -52,14 +53,6 @@ JUNK = re.compile(r"\b(cocomelon|nursery|for kids|kids songs?|bolalar|detsk\w*|m
                   r"reaction|trailer|tutorial|gameplay|podcast|shorts)\b")
 
 
-def refine(query: str) -> str:
-    """Qisqa, umumiy so'rovga 'music' qo'shadi."""
-    words = normalize_text(query).split()
-    if len(words) <= 2 and not {"music", "song", "remix", "audio"} & set(words):
-        return f"{query} music"
-    return query
-
-
 def clean_results(query: str, tracks: list) -> list:
     wanted = JUNK.search(normalize_text(query))
     good = [t for t in tracks if 60 <= t["duration"] <= 900
@@ -70,16 +63,11 @@ def clean_results(query: str, tracks: list) -> list:
     return good
 
 
-def is_youtube_id(video_id: str) -> bool:
-    """YouTube ID odatda 11 ta belgidan iborat va faqat raqam emas."""
-    return len(video_id) == 11 and not video_id.isdigit()
-
-
-def yt_search(query: str) -> list:
-    """Zaxira (fallback): SoundCloud orqali qidiruv."""
+def sc_search(query: str) -> list:
+    """SoundCloud: server orqali striming qilinadigan treklar."""
     opts = {"quiet": True, "extract_flat": True, "skip_download": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"scsearch25:{refine(query)}", download=False)
+        info = ydl.extract_info(f"scsearch25:{query}", download=False)
     tracks = []
     for e in info.get("entries") or []:
         vid, duration = e.get("id"), e.get("duration")
@@ -95,80 +83,50 @@ def yt_search(query: str) -> list:
             "channel": e.get("uploader") or e.get("channel") or "",
             "duration": int(duration),
             "thumbnail": thumb,
-            "stream_url": f"/stream/{vid}",
         })
     return clean_results(query, tracks)[:15]
 
 
-async def hybrid_search(query: str) -> list:
-    """Avval Piped (YouTube rasmiy treklari), bo'lmasa SoundCloud."""
-    tracks = []
-    try:
-        piped_items = await search_youtube_piped(query, limit=15)
-        for item in piped_items:
-            vid = str(item["id"])
-            tracks.append({
-                "id": vid,
-                "title": item.get("title") or "Nomsiz",
-                "channel": item.get("artist") or "",
-                "duration": int(item.get("duration") or 0),
-                "thumbnail": item.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
-                "stream_url": f"/stream/{vid}",
-            })
-        tracks = clean_results(query, tracks)
-    except Exception:
-        log.exception("Piped qidiruvida xatolik")
-
-    # Agar Piped ishlamasa yoki hech narsa topmasa -> SoundCloud
-    if not tracks:
-        tracks = await asyncio.to_thread(yt_search, query)
-    return tracks[:15]
+async def find_tracks(query: str) -> list:
+    """YouTube (rasmiy treklar, brauzerda ijro) + SoundCloud (server orqali)."""
+    yt, sc = await asyncio.gather(youtube_api.search(http, query),
+                                  asyncio.to_thread(sc_search, query),
+                                  return_exceptions=True)
+    for name, res in (("YouTube", yt), ("SoundCloud", sc)):
+        if isinstance(res, Exception):
+            log.warning("%s qidiruvi: %r", name, res)
+    if isinstance(yt, Exception) and isinstance(sc, Exception):
+        raise sc
+    yt = [] if isinstance(yt, Exception) else clean_results(query, yt)
+    sc = [] if isinstance(sc, Exception) else sc
+    return yt[:8] + sc[:10]
 
 
 def sc_resolve(video_id: str) -> dict:
-    """SoundCloud ID dan audio URL olish."""
-    opts = {
-        "skip_download": True,
-        "format": "bestaudio[protocol^=http]/bestaudio/best",
-    }
+    """SoundCloud ID dan audio URL. DRM formatlar ishlatilmaydi."""
+    opts = {"skip_download": True,
+            "format": "bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]"}
     with ydl(**opts) as y:
         info = y.extract_info(f"https://api.soundcloud.com/tracks/{video_id}", download=False)
-    mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm"}
+    mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "mp3": "audio/mpeg"}
     return {"url": info["url"], "headers": dict(info.get("http_headers") or {}),
-            "mime": mime.get(info.get("ext"), "application/octet-stream")}
+            "mime": mime.get(info.get("ext"), "audio/mpeg"),
+            "hls": str(info.get("protocol", "")).startswith("m3u8")}
 
 
-async def yt_or_sc_resolve(video_id: str) -> dict:
-    """YouTube ID bo'lsa Cobalt/Piped orqali, SoundCloud ID bo'lsa yt-dlp orqali yechadi."""
-    if is_youtube_id(video_id):
-        url = await get_youtube_audio_stream(video_id)
-        if not url:
-            raise RuntimeError("Cobalt va Piped audio bermadi")
-        return {
-            "url": url,
-            "headers": {"User-Agent": "Mozilla/5.0"},
-            "mime": "audio/mpeg",
-        }
-    return await asyncio.to_thread(sc_resolve, video_id)
+db.init()
+http = httpx.AsyncClient(timeout=30, follow_redirects=True)
+router = APIRouter()
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    db.init()
-    app.state.http = httpx.AsyncClient(timeout=30, follow_redirects=True)
-    yield
-    await app.state.http.aclose()
-
-
-app = FastAPI(title="Music Mini App", lifespan=lifespan)
-
-
-@app.get("/")
+@router.get("/")
+@router.get("/miniapp")
+@router.get("/miniapp/")
 async def index():
     return FileResponse(INDEX)
 
 
-@app.get("/search", dependencies=[Depends(search_access)])
+@router.get("/search", dependencies=[Depends(search_access)])
 async def search(q: str = Query(..., min_length=1, max_length=100)):
     key = normalize_text(q)
     if not key:
@@ -176,9 +134,7 @@ async def search(q: str = Query(..., min_length=1, max_length=100)):
     results = cache_get(search_cache, key)
     if results is None:
         try:
-            results = await hybrid_search(q.strip())
-            if not results and key != q.strip().lower():
-                results = await hybrid_search(key)
+            results = await find_tracks(q.strip())
         except Exception:
             log.exception("Qidiruv xatosi")
             results = []
@@ -204,6 +160,7 @@ class Song(BaseModel):
 
 class Favorite(Song):
     duration: int = 0
+    thumbnail: str = Field("", max_length=500)
 
 
 def same_user(user_id: int, real: int):
@@ -211,28 +168,30 @@ def same_user(user_id: int, real: int):
         raise HTTPException(403, "Ruxsat yo'q")
 
 
-@app.get("/favorites/{user_id}")
+@router.get("/favorites/{user_id}")
 def get_favorites(user_id: int, real: int = Depends(current_user)):
     same_user(user_id, real)
     return {"results": [signed(t) for t in db.list_favorites(user_id)]}
 
 
-@app.post("/favorites")
+@router.post("/favorites")
 def add_favorite(song: Favorite, real: int = Depends(current_user)):
     same_user(song.user_id, real)
     db.add_favorite(real, song.video_id, song.title, song.channel, song.duration,
-                    f"https://i.ytimg.com/vi/{song.video_id}/mqdefault.jpg")
+                    f"https://i.ytimg.com/vi/{song.video_id}/mqdefault.jpg"
+                    if is_youtube_id(song.video_id) else
+                    song.thumbnail if song.thumbnail.startswith("https://") else "")
     return {"ok": True}
 
 
-@app.delete("/favorites/{user_id}/{video_id}")
+@router.delete("/favorites/{user_id}/{video_id}")
 def remove_favorite(user_id: int, video_id: str, real: int = Depends(current_user)):
     same_user(user_id, real)
     db.delete_favorite(user_id, video_id)
     return {"ok": True}
 
 
-@app.post("/send-to-chat", status_code=202)
+@router.post("/send-to-chat", status_code=202)
 async def send_to_chat(song: Song, tasks: BackgroundTasks, real: int = Depends(current_user)):
     same_user(song.user_id, real)
     tasks.add_task(deliver_quietly, real, song.video_id, song.title, song.channel)
@@ -248,7 +207,7 @@ async def resolve(video_id: str) -> dict:
         return info
     task = inflight.get(video_id)
     if not task:
-        task = inflight[video_id] = asyncio.create_task(yt_or_sc_resolve(video_id))
+        task = inflight[video_id] = asyncio.create_task(asyncio.to_thread(sc_resolve, video_id))
         task.add_done_callback(lambda _: inflight.pop(video_id, None))
     info = await asyncio.shield(task)
     cache_set(stream_cache, video_id, info)
@@ -266,7 +225,7 @@ async def fetch_chunk(video_id: str, start: int, end: int):
         headers = {**info["headers"], "Range": f"bytes={start}-{end}",
                    "Accept-Encoding": "identity"}
         try:
-            r = await app.state.http.get(info["url"], headers=headers)
+            r = await http.get(info["url"], headers=headers)
         except httpx.HTTPError:
             r = None
         if r is not None and r.status_code in (206, 416):
@@ -275,12 +234,21 @@ async def fetch_chunk(video_id: str, start: int, end: int):
     raise HTTPException(502, "Audio serveri javob bermadi")
 
 
-@app.get("/stream/{video_id}")
+@router.get("/stream/{video_id}")
 async def stream(video_id: str, request: Request, exp: int = 0, sig: str = ""):
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", video_id):
         raise HTTPException(400, "Noto'g'ri ID")
     if exp < time.time() or not hmac.compare_digest(mac(f"{video_id}:{exp}").encode(), sig.encode()):
         raise HTTPException(403, "Havola eskirgan")
+    if is_youtube_id(video_id):
+        raise HTTPException(404, "YouTube treklari pleyerning o'zida ijro etiladi")
+    try:
+        info = await resolve(video_id)
+    except Exception:
+        log.exception("Audio resolve xatosi")
+        raise HTTPException(502, "Audio havolasini olib bo'lmadi")
+    if info.get("hls"):
+        return await playlist(video_id, info)
     header = request.headers.get("range")
     m = re.fullmatch(r"bytes=(\d*)-(\d*)", header or "")
     first, last = m.groups() if m else ("", "")
@@ -319,3 +287,46 @@ async def stream(video_id: str, request: Request, exp: int = 0, sig: str = ""):
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
     return StreamingResponse(body(), status_code=206 if m else 200,
                              media_type=info["mime"], headers=headers)
+
+
+def segment_url(url: str) -> str:
+    return f"/segment?u={quote(url, safe='')}&sig={mac('seg:' + url)}"
+
+
+async def playlist(video_id: str, info: dict) -> Response:
+    """HLS ro'yxatini qaytaradi; bo'laklar /segment orqali, diskka yozilmaydi."""
+    r = await http.get(info["url"], headers=info["headers"])
+    if r.status_code != 200:
+        stream_cache.pop(video_id, None)
+        info = await resolve(video_id)
+        r = await http.get(info["url"], headers=info["headers"])
+    if r.status_code != 200:
+        raise HTTPException(502, "Audio serveri javob bermadi")
+    text, base = r.text, str(r.url)
+    if "#EXT-X-KEY" in text and "METHOD=NONE" not in text:
+        raise HTTPException(403, "Bu trek himoyalangan")
+    lines = []
+    for line in text.splitlines():
+        if line and not line.startswith("#"):
+            line = segment_url(urljoin(base, line))
+        else:
+            line = re.sub(r'URI="([^"]+)"',
+                          lambda m: f'URI="{segment_url(urljoin(base, m[1]))}"', line)
+        lines.append(line)
+    return Response("\n".join(lines), media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "no-store"})
+
+
+@router.get("/segment")
+async def segment(u: str, sig: str):
+    # faqat o'zimiz imzolagan manzillar: ochiq proksi emas
+    if not hmac.compare_digest(mac("seg:" + u).encode(), sig.encode()):
+        raise HTTPException(403, "Ruxsat yo'q")
+    r = await http.get(u)
+    if r.status_code != 200:
+        raise HTTPException(502, "Bo'lak olinmadi")
+    return Response(r.content, media_type=r.headers.get("content-type", "audio/mp4"))
+
+
+app = FastAPI(title="Music Mini App")   # docker compose / lokal: uvicorn main:app
+app.include_router(router)

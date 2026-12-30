@@ -2,6 +2,7 @@
 <html lang="uz">
 <head>
 <meta charset="UTF-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Musiqa</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -40,6 +41,10 @@ nav button.on{background:var(--text);color:var(--bg)}
 #play{background:var(--accent);color:var(--bg);border-radius:50%;width:52px;height:52px;font-size:20px}
 .speed{border:1px solid var(--muted);background:none;color:var(--text);border-radius:20px;padding:6px 10px;font-size:12px;margin-top:8px;cursor:pointer}
 .speed.on{background:var(--accent);border-color:var(--accent);color:var(--bg);font-weight:600}
+#ytbox{height:200px;margin-bottom:10px;border-radius:10px;overflow:hidden;background:#000}
+#ytbox iframe{width:100%;height:100%;border:0}
+body.video{padding-bottom:440px}
+body.video #toast{bottom:450px}
 </style>
 </head>
 <body>
@@ -52,6 +57,7 @@ nav button.on{background:var(--text);color:var(--bg)}
 <main id="list"></main>
 
 <section id="player">
+  <div id="ytbox" hidden><div id="yt"></div></div>
   <div class="row">
     <img id="cover" alt="">
     <div class="info"><b id="title">Qo'shiq tanlanmagan</b><span id="artist"></span></div>
@@ -74,6 +80,7 @@ nav button.on{background:var(--text);color:var(--bg)}
 <div id="toast" role="status" hidden></div>
 <audio id="audio" preload="metadata"></audio>
 
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.light.min.js"></script>
 <script>
 const tg = window.Telegram?.WebApp;
 tg?.ready(); tg?.expand();
@@ -105,7 +112,7 @@ async function api(url, method = 'GET', body) {
   if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : "Amal bajarilmadi");
   return data;
 }
-const songBody = t => ({user_id: userId, video_id: t.id, title: t.title, channel: t.channel, duration: t.duration});
+const songBody = t => ({user_id: userId, video_id: t.id, title: t.title, channel: t.channel, duration: t.duration, thumbnail: t.thumbnail});
 
 async function loadFavorites() {
   try { favorites = (await api(`/favorites/${userId}`)).results; }
@@ -193,14 +200,50 @@ function applyRate() {
   audio.preservesPitch = audio.webkitPreservesPitch = false;
   audio.defaultPlaybackRate = audio.playbackRate = rate;
 }
-const start = () => audio.play().catch(() => {});
+// YouTube: rasmiy IFrame pleyer (tinglovchi qurilmasida ishlaydi)
+const isYt = t => !!t && t.id.length === 11 && !/^\d+$/.test(t.id);
+let yt, ytPromise, hls;
+function youtube() {
+  return ytPromise ||= new Promise(ready => {
+    window.onYouTubeIframeAPIReady = () => new YT.Player('yt', {
+      width: '100%', height: '200',
+      playerVars: {playsinline: 1, origin: location.origin},
+      events: {
+        onReady: e => { yt = e.target; ready(yt); },
+        onStateChange: e => {
+          if (!isYt(current())) return;
+          $('play').textContent = e.data === 1 ? '⏸\uFE0E' : '▶\uFE0E';
+          if (e.data === 1) yt.setPlaybackRate(ytRate());
+          if (e.data === 0) load(index + 1);
+        },
+        onError: () => toast("Bu videoni ijro etib bo'lmadi")
+      }
+    });
+    const s = document.createElement('script');
+    s.src = 'https://www.youtube.com/iframe_api';
+    document.head.append(s);
+  });
+}
+// YouTube 0.85x ni qo'llamaydi, eng yaqini 0.75x
+const ytRate = () => rate < 1 ? 0.75 : rate;
+const start = () => isYt(current()) ? yt?.playVideo() : audio.play().catch(() => {});
 
 function load(i) {
   if (!queue.length) return;
   index = (i + queue.length) % queue.length;
   const t = current();
-  audio.src = t.stream_url;
-  applyRate(); start();
+  hls?.destroy(); hls = null;
+  const video = isYt(t);
+  $('ytbox').hidden = !video; document.body.classList.toggle('video', video);
+  $('play').textContent = '▶\uFE0E';
+  if (video) {
+    audio.pause(); audio.removeAttribute('src');
+    youtube().then(p => { if (current()?.id === t.id) p.loadVideoById(t.id); });
+  } else {
+    yt?.stopVideo();
+    audio.src = t.stream_url;
+    applyRate(); start();
+  }
   $('title').textContent = t.title;
   $('artist').textContent = t.channel;
   $('cover').src = t.thumbnail;
@@ -210,28 +253,45 @@ function load(i) {
   render();
 }
 
-const length = () => isFinite(audio.duration) && audio.duration ? audio.duration : current()?.duration || 0;
+const length = () => isYt(current()) ? yt?.getDuration() || current().duration :
+  isFinite(audio.duration) && audio.duration ? audio.duration : current()?.duration || 0;
 $('play').onclick = () => {
   if (!current()) { if (shown().length) { queue = [...shown()]; load(0); } return; }
+  if (isYt(current())) { yt?.getPlayerState() === 1 ? yt.pauseVideo() : yt?.playVideo(); return; }
   audio.paused ? start() : audio.pause();
 };
-$('prev').onclick = () => audio.currentTime > 4 ? audio.currentTime = 0 : load(index - 1);
+const position = () => isYt(current()) ? yt?.getCurrentTime() || 0 : audio.currentTime;
+const seekTo = s => isYt(current()) ? yt?.seekTo(s, true) : audio.currentTime = s;
+$('prev').onclick = () => position() > 4 ? seekTo(0) : load(index - 1);
 $('next').onclick = () => load(index + 1);
 audio.onplay = () => $('play').textContent = '⏸\uFE0E';
 audio.onpause = () => $('play').textContent = '▶\uFE0E';
 audio.onended = () => load(index + 1);
 audio.onloadedmetadata = () => { applyRate(); $('dur').textContent = fmt(length()); };
-audio.onerror = () => $('artist').textContent = 'Ijro etib bo\'lmadi. Boshqa qo\'shiqni tanlang.';
-audio.ontimeupdate = () => {
-  if (seeking || !length()) return;
-  $('seek').value = audio.currentTime / length() * 1000;
-  $('cur').textContent = fmt(audio.currentTime);
+audio.onerror = () => {
+  const t = current();
+  if (!t || isYt(t)) return;
+  // brauzer HLS'ni o'zi o'qiy olmasa, hls.js ishlatiladi
+  if (!hls && window.Hls?.isSupported()) {
+    hls = new Hls();
+    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) $('artist').textContent = "Ijro etib bo'lmadi"; });
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { applyRate(); start(); });
+    hls.loadSource(t.stream_url); hls.attachMedia(audio);
+  } else $('artist').textContent = "Ijro etib bo'lmadi. Boshqa qo'shiqni tanlang.";
 };
+const tick = () => {
+  if (seeking || !length()) return;
+  $('seek').value = position() / length() * 1000;
+  $('cur').textContent = fmt(position());
+  $('dur').textContent = fmt(length());
+};
+audio.ontimeupdate = tick;
+setInterval(() => { if (isYt(current())) tick(); }, 500);
 $('seek').oninput = e => { seeking = true; $('cur').textContent = fmt(e.target.value / 1000 * length()); };
-$('seek').onchange = e => { if (current()) audio.currentTime = e.target.value / 1000 * length(); seeking = false; };
+$('seek').onchange = e => { if (current()) seekTo(e.target.value / 1000 * length()); seeking = false; };
 
 document.querySelectorAll('.speed').forEach(b => b.onclick = () => {
-  rate = Number(b.dataset.rate); applyRate();
+  rate = Number(b.dataset.rate); applyRate(); yt?.setPlaybackRate(ytRate());
   document.querySelectorAll('.speed').forEach(x => x.classList.toggle('on', x === b));
 });
 if ('mediaSession' in navigator) {
