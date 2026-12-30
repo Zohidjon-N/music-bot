@@ -87,25 +87,46 @@ def sc_search(query: str) -> list:
     return clean_results(query, tracks)[:15]
 
 
-async def find_tracks(query: str) -> list:
-    """YouTube (rasmiy treklar, brauzerda ijro) + SoundCloud (server orqali)."""
-    yt, sc = await asyncio.gather(youtube_api.search(http, query),
-                                  asyncio.to_thread(sc_search, query),
-                                  return_exceptions=True)
-    for name, res in (("YouTube", yt), ("SoundCloud", sc)):
-        if isinstance(res, Exception):
-            log.warning("%s qidiruvi: %r", name, res)
-    if isinstance(yt, Exception) and isinstance(sc, Exception):
-        raise sc
-    yt = [] if isinstance(yt, Exception) else clean_results(query, yt)
-    sc = [] if isinstance(sc, Exception) else sc
-    return yt[:8] + sc[:10]
+# so'rovda bo'lmasa, bunday nusxalar "mos natija" hisoblanmaydi
+VARIANT = re.compile(r"\b(cover|remix|karaoke|instrumental|nightcore|slowed|sped|reverb|8d|mashup)\b")
+
+
+def is_match(query: str, track: dict) -> bool:
+    """So'rovning barcha so'zlari bor va bu cover/remix emas."""
+    q = normalize_text(query)
+    title = normalize_text(f"{track['title']} {track['channel']}")
+    squeezed = title.replace(" ", "")          # 'redred' ~ 'RED RED'
+    if VARIANT.search(title) and not VARIANT.search(q):
+        return False
+    return bool(q) and all(w in squeezed for w in q.split())
+
+
+async def find_tracks(query: str, with_youtube: bool = False) -> list:
+    """Avval SoundCloud (audio). Mos trek bo'lmasa yoki so'ralsa, YouTube."""
+    try:
+        sc = await asyncio.to_thread(sc_search, query)
+        error = None
+    except Exception as e:
+        log.warning("SoundCloud qidiruvi: %r", e)
+        sc, error = [], e
+    good = [t for t in sc if is_match(query, t)]
+    if good and not with_youtube:
+        return good[:12]        # YouTube kvotasi sarflanmaydi
+    try:
+        yt = clean_results(query, await youtube_api.search(http, query))[:8]
+    except Exception as e:
+        log.warning("YouTube qidiruvi: %r", e)
+        yt = []
+    if error and not yt:
+        raise error
+    rest = [t for t in sc if t not in good]
+    return good[:8] + yt + rest[:5]
 
 
 def sc_resolve(video_id: str) -> dict:
     """SoundCloud ID dan audio URL. DRM formatlar ishlatilmaydi."""
     opts = {"skip_download": True,
-            "format": "bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]"}
+            "format": "bestaudio[format_id!*=preview][acodec^=mp4a]/bestaudio[format_id!*=preview][ext=mp3]"}
     with ydl(**opts) as y:
         info = y.extract_info(f"https://api.soundcloud.com/tracks/{video_id}", download=False)
     mime = {"m4a": "audio/mp4", "mp4": "audio/mp4", "mp3": "audio/mpeg"}
@@ -127,21 +148,22 @@ async def index():
 
 
 @router.get("/search", dependencies=[Depends(search_access)])
-async def search(q: str = Query(..., min_length=1, max_length=100)):
+async def search(q: str = Query(..., min_length=1, max_length=100), yt: bool = False):
     key = normalize_text(q)
     if not key:
         return {"results": []}
-    results = cache_get(search_cache, key)
+    cache_key = (key, yt)
+    results = cache_get(search_cache, cache_key)
     if results is None:
         try:
-            results = await find_tracks(q.strip())
+            results = await find_tracks(q.strip(), yt)
         except Exception:
             log.exception("Qidiruv xatosi")
             results = []
             if not fuzzy_search(q, library):
                 raise HTTPException(502, "Musiqa qidiruvi ishlamadi")
         if results:
-            cache_set(search_cache, key, results)
+            cache_set(search_cache, cache_key, results)
             for t in results:
                 library[t["id"]] = t
             while len(library) > MAX_ITEMS:

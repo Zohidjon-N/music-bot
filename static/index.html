@@ -45,6 +45,8 @@ nav button.on{background:var(--text);color:var(--bg)}
 #ytbox iframe{width:100%;height:100%;border:0}
 body.video{padding-bottom:440px}
 body.video #toast{bottom:450px}
+#more{display:block;margin:12px auto}
+#more[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -55,6 +57,7 @@ body.video #toast{bottom:450px}
 </header>
 <div id="status">Qo'shiq nomini yozib qidiring.</div>
 <main id="list"></main>
+<button id="more" class="speed" hidden>YouTube'dan ham qidirish</button>
 
 <section id="player">
   <div id="ytbox" hidden><div id="yt"></div></div>
@@ -142,7 +145,8 @@ async function sendToChat(t) {
   sending.delete(t.id); render();
 }
 const heart = t => isFav(t) ? '❤️' : '🤍';
-const plane = t => sending.has(t?.id) ? '⏳' : sent.has(t?.id) ? '✅' : '✈️';
+// YouTube trek uchun chatga audio emas, havola boradi
+const plane = t => sending.has(t?.id) ? '⏳' : sent.has(t?.id) ? '✅' : t && isYt(t) ? '🔗' : '✈️';
 function action(label, icon, run) {
   const b = document.createElement('button');
   b.className = 'act'; b.ariaLabel = label; b.textContent = icon; b.onclick = run;
@@ -154,13 +158,14 @@ function render() {
   $('send').textContent = plane(current());
   $('status').textContent = tab === 'search' ? searchText :
     favorites.length ? '' : "Hali sevimli qo'shiq yo'q. 🤍 ni bosib qo'shing.";
+  $('more').hidden = tab !== 'search' || !results.length || results.some(isYt);
   $('list').replaceChildren(...shown().map((t, i) => {
     const el = document.createElement('button');
     el.className = 'track' + (t.id === current()?.id ? ' active' : '');
     el.innerHTML = '<img alt="" loading="lazy"><div class="info"><b></b><span></span></div><time></time>';
     el.querySelector('img').src = t.thumbnail;
     el.querySelector('b').textContent = t.title;
-    el.querySelector('span').textContent = t.channel;
+    el.querySelector('span').textContent = `${isYt(t) ? 'YouTube' : 'SoundCloud'} · ${t.channel}`;
     el.querySelector('time').textContent = fmt(t.duration);
     el.onclick = () => { queue = [...shown()]; load(i); };
     const row = document.createElement('div');
@@ -171,12 +176,12 @@ function render() {
   }));
 }
 
-async function search(q) {
+async function search(q, withYt = false) {
   request?.abort();
   request = new AbortController();
   searchText = 'Qidirilmoqda...'; render();
   try {
-    const r = await fetch('/search?q=' + encodeURIComponent(q), {signal: request.signal,
+    const r = await fetch('/search?q=' + encodeURIComponent(q) + (withYt ? '&yt=true' : ''), {signal: request.signal,
       headers: {'X-Init-Data': tg?.initData || ''}});
     if (!r.ok) throw new Error();
     results = (await r.json()).results;
@@ -193,6 +198,7 @@ $('q').oninput = e => {
   const q = e.target.value.trim();
   if (q.length > 1) timer = setTimeout(() => search(q), 600);
 };
+$('more').onclick = () => search($('q').value.trim(), true);
 $('q').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
 
 function applyRate() {
@@ -315,7 +321,7 @@ if (userId) loadFavorites();
 const params = new URLSearchParams(location.search);
 if (params.get('q')) {
   $('q').value = params.get('q');
-  search(params.get('q')).then(() => {
+  search(params.get('q'), params.get('play')?.length === 11).then(() => {
     const i = results.findIndex(t => t.id === params.get('play'));
     if (i >= 0) { queue = [...results]; load(i); }
   });

@@ -45,7 +45,7 @@ def current_user(x_init_data: str = Header("")) -> int:
 def download(video_id: str, folder: str) -> Path:
     opts = {
         "max_filesize": MAX_BYTES,
-        "format": "bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]",
+        "format": "bestaudio[format_id!*=preview][acodec^=mp4a]/bestaudio[format_id!*=preview][ext=mp3]",
         "outtmpl": f"{folder}/{video_id}.%(ext)s",
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1200"),
     }
@@ -75,7 +75,8 @@ async def send_link(user_id: int, text: str):
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             await client.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                              data={"chat_id": user_id, "text": text})
+                              data={"chat_id": user_id, "text": text,
+                                    "link_preview_options": '{"is_disabled": true}'})
     except httpx.HTTPError:
         logging.warning("Xabar yuborilmadi")   # tokenni logga yozmaymiz
 
@@ -92,7 +93,7 @@ async def deliver(user_id: int, video_id: str, title: str, channel: str):
                 return
             db.set_file_id(video_id, None)   # eskirgan file_id
         if is_youtube_id(video_id):          # YouTube'dan yuklamaymiz, havola yuboramiz
-            await send_link(user_id, f"{title}\nhttps://youtu.be/{video_id}")
+            await send_link(user_id, f"🔗 {title}\nhttps://youtu.be/{video_id}")
             return
         async with slots:
             # papka blokdan chiqishda fayl bilan birga o'chadi
